@@ -136,10 +136,11 @@ def test_mcp_tools_registered():
     async def check():
         async with mcp._lifespan_manager(), Client(mcp) as client:
             assert client.server_info.name == "Freedo"
-            assert client.server_info.version == version("freedo") == "0.4.0"
+            assert client.server_info.version == version("freedo") == "0.5.0"
             tools = await client.list_tools()
             names = {tool.name for tool in tools}
-            assert names == {"list_env", "http_request", "upload_file", "get_request", "read_result"}
+            assert names == {"list_env", "http_request", "upload_file", "get_request", "read_result",
+                             "upload_file_base64", "stage_file_chunk", "upload_staged_file", "discard_staged_file"}
             schema = next(tool.inputSchema for tool in tools if tool.name == "http_request")
             assert schema["properties"]["base64"]["default"] is True
             assert schema["properties"]["json_body"]["deprecated"] is True
