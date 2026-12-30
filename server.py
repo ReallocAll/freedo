@@ -145,6 +145,20 @@ def _framed_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _redact_file_bytes(data: bytes, used: set[str]) -> bytes:
+    """Never let Base64 formatting hide literal or JSON-escaped credentials."""
+    patterns = {
+        value
+        for secret in used
+        for value in (secret.encode("utf-8"),
+                      json.dumps(secret, ensure_ascii=True)[1:-1].encode("ascii"))
+        if value
+    }
+    for pattern in sorted(patterns, key=len, reverse=True):
+        data = data.replace(pattern, b"[REDACTED]")
+    return data
+
+
 def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
                parse_json: bool, force_base64: bool = False) -> tuple[str, bytes, Any | None]:
     """Redact before caching; small JSON may also be returned as a native value."""
@@ -153,6 +167,8 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
     try:
         decoded = body.decode(encoding)
     except (UnicodeDecodeError, LookupError):
+        if force_base64:
+            return "base64", _redact_file_bytes(body, used), None
         result = body
         for secret in sorted(used, key=len, reverse=True):
             result = result.replace(secret.encode("utf-8"), b"[REDACTED]")
@@ -166,7 +182,7 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
             pass
         else:
             safe = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return ("base64", safe, None) if force_base64 else ("json", safe, value)
+            return ("base64", _redact_file_bytes(safe, used), None) if force_base64 else ("json", safe, value)
 
     original_decoded = decoded
     decoded = _redact(decoded, used)
@@ -177,7 +193,8 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
     if force_base64:
         # Preserve the source byte representation when redaction was unnecessary.
         # Authenticated JSON keeps normal parse/redaction semantics above.
-        return "base64", body if decoded == original_decoded else decoded.encode("utf-8"), None
+        safe = body if decoded == original_decoded else decoded.encode("utf-8")
+        return "base64", _redact_file_bytes(safe, used), None
     return ("json" if json_type and not parse_json else "text"), decoded.encode("utf-8"), None
 
 

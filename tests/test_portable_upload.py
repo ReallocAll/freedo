@@ -194,3 +194,11 @@ def test_forced_base64_keeps_authenticated_json_redaction():
     )
     assert fmt == "base64"
     assert json.loads(sanitized) == {"token": "[REDACTED]"}
+
+def test_forced_base64_redacts_literal_bytes_even_with_wrong_charset():
+    fmt, sanitized, _ = server._safe_body(
+        b"secret!", "utf-16", "application/octet-stream",
+        {"secret"}, True, force_base64=True,
+    )
+    assert fmt == "base64"
+    assert sanitized == b"[REDACTED]!"
