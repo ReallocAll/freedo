@@ -49,6 +49,9 @@ Plaintext calls are also supported: explicitly set `base64=false`, supply the HT
 | `list_env()` | List credential names and descriptions without returning secret values. |
 | `http_request(...)` | Send an HTTP request with optional credential substitution. |
 | `upload_file(file, method, url, ...)` | Stream a ChatGPT attachment to an HTTP API. |
+| `stage_file_chunk(data_base64, offset=0, file_ref=None)` | Stage bytes from any MCP client, including Muse. |
+| `upload_staged_file(file_ref, expected_size_bytes, expected_sha256, method, url, ...)` | Upload verified staged bytes (raw or multipart). |
+| `discard_staged_file(file_ref)` | Remove an unused staged file. |
 | `get_request(task_id)` | Poll a background request and retrieve its result. |
 | `read_result(result_ref, offset=0, limit_bytes=2097152)` | Read a cached response by byte offset. |
 
@@ -126,6 +129,28 @@ The response cache is process-local and can lose entries through eviction, resta
 `filename` overrides the attachment name. Freedo calculates `Content-Length` in both modes. Optional `expected_sha256` verifies the file before contacting the target API. The result includes `upload.filename`, `upload.size_bytes`, and `upload.sha256` alongside the HTTP response.
 
 Each call downloads the attachment again and streams it through a temporary file. The target API's size limits and upload protocol still apply.
+
+### Portable file uploads (Muse and other MCP clients)
+
+For a small raw HTTP body, use `http_request` with `body_base64` (2 MiB default, 4 MiB maximum).
+For multipart or larger files, use portable tools which do not require an OpenAI attachment or a public file URL.
+
+1. Read the local file in original binary bytes. Call `stage_file_chunk` with the Base64-encoded first chunk (up to 1 MiB decoded), offset 0 and no file_ref.
+2. Pass the returned `file_ref` and `next_offset` with each subsequent Base64 chunk. If a call returns `offset_mismatch`, inspect `next_offset` rather than appending bytes twice. Each response reports the cumulative SHA-256.
+3. Call `upload_staged_file` with the reference, original file size and independently computed lowercase SHA-256, along with the target HTTP options. Both raw and multipart modes retain the behavior of `upload_file`.
+4. If no upload is needed, call `discard_staged_file`.
+
+For example, stage three bytes, including binary zero:
+
+```json
+{"data_base64":"AP8Q","offset":0}
+```
+
+The upload takes ordinary MCP JSON arguments, including `file_ref`, `expected_size_bytes`, `expected_sha256`, `method`, `url`, optional `filename`, `content_type`, `mode`, `field_name`, and `form_fields`. Keep the file reference private. Base64 is encoding, not encryption.
+
+Portable staging is process-local, with a 512 MB aggregate quota, up to 16 staged/active files, and a 15-minute idle expiration checked on staging operations. `upload_staged_file` is direct and single-use; it does not send an HTTP request when size or SHA-256 is wrong. Horizon may route different calls to different instances; `STAGED_FILE_NOT_FOUND` indicates unavailable local staging, not permission to replay a possibly successful upload. Re-stage from original bytes if the file is lost before upload; if the upload response itself is lost, verify upstream state first. No public storage or shared filesystem is required.
+
+Responses remain client-neutral: `http_request` returns binary data as Base64 (or `result_ref` for larger bodies); use `read_result` with the returned offsets, decode each page separately, and join its bytes.
 
 ## Local development
 

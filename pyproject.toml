@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freedo"
-version = "0.4.0"
+version = "0.5.0"
 description = "Provider-agnostic HTTP API MCP for trusted agents"
 requires-python = ">=3.12"
 dependencies = [
@@ -16,7 +16,7 @@ dependencies = [
 test = ["pytest==9.2.0", "pytest-asyncio>=1.4,<2"]
 
 [tool.setuptools]
-py-modules = ["server", "mcp_server", "result_cache"]
+py-modules = ["server", "mcp_server", "result_cache", "staged_upload"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

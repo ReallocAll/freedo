@@ -21,6 +21,7 @@ from fastmcp_tasks import TasksExtension
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from result_cache import MAX_STORED_BYTES, ResultCache, ResultNotFoundError, ResourceLimitError
+from staged_upload import MAX_UPLOAD_BYTES, StageError, StageStore, StagedFile
 
 mcp = FastMCP("Freedo", version=version("freedo"))
 mcp.add_extension(TasksExtension())
@@ -31,7 +32,7 @@ MAX_LIMIT = 4 * 1024 * 1024
 MAX_TOOL_ENVELOPE = 5_500_000
 MAX_PAGE_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_PAGE_BYTES = 2 * 1024 * 1024
-MAX_UPLOAD_BYTES = 512_000_000  # 512 MB, decimal; matches the ChatGPT file limit.
+STAGED_FILES = StageStore()
 AUTO_FOREGROUND_SECONDS = 15
 RESULTS = ResultCache()
 REFERENCE = re.compile(r"\{\{env:(APIKEY_[A-Za-z0-9_]+)\}\}")
@@ -510,8 +511,9 @@ async def _execute_upload(
     max_total_response_bytes: int = MAX_STORED_BYTES,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    staged: StagedFile | None = None,
 ) -> dict[str, Any]:
-    """Download and forward an attachment within one Docket execution."""
+    """Forward either a native attachment or a verified portable staged file."""
     try:
         response_limit = _limit(max_response_bytes, "max_response_bytes")
         total_limit = _limit(max_total_response_bytes, "max_total_response_bytes", MAX_STORED_BYTES)
@@ -525,7 +527,7 @@ async def _execute_upload(
             raise FreedoError("expected_sha256 must be a lowercase SHA-256 hex digest")
         if filename is not None and not filename:
             raise FreedoError("filename cannot be empty")
-        file_ref = OpenAIFile.model_validate(file)
+        file_ref = OpenAIFile.model_validate(file) if staged is None else None
         used: set[str] = set()
         url = _inject(url, used)
         headers = _inject(headers or {}, used)
@@ -542,15 +544,18 @@ async def _execute_upload(
             raw_auth = f"{auth['username']}:{auth['password']}".encode("utf-8")
             headers["Authorization"] = "Basic " + base64.b64encode(raw_auth).decode("ascii")
             used.add(headers["Authorization"])
-        with tempfile.TemporaryFile(mode="w+b") as temporary:
+        with (tempfile.TemporaryFile(mode="w+b") if staged is None else nullcontext(staged.stream)) as temporary:
             async with httpx.AsyncClient(
                 timeout=timeout, follow_redirects=False, transport=transport,
             ) as client:
-                size, digest = await _download_attachment(client, file_ref, temporary)
+                if staged is None:
+                    size, digest = await _download_attachment(client, file_ref, temporary)
+                else:
+                    size, digest = staged.size, staged.digest.hexdigest()
                 if expected_sha256 is not None and digest != expected_sha256:
                     return {"error": "CONTENT_MISMATCH"}
-                effective_name = filename or file_ref.file_name or "upload"
-                media_type = content_type or file_ref.mime_type or "application/octet-stream"
+                effective_name = filename or (file_ref.file_name if file_ref else None) or "upload"
+                media_type = content_type or (file_ref.mime_type if file_ref else None) or "application/octet-stream"
                 if mode == "raw":
                     headers.setdefault("Content-Type", media_type)
                     headers["Content-Length"] = str(size)
@@ -819,6 +824,79 @@ async def upload_file(
     if execution == "direct":
         return ToolResult(content=_format_result(await _execute_upload(*arguments)))
     return await _enqueue_task(_run_background_upload, arguments, execution)
+
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                       "idempotentHint": False, "openWorldHint": False})
+def stage_file_chunk(data_base64: str, offset: int = 0,
+                     file_ref: str | None = None) -> ToolResult:
+    """Stage portable file bytes from any MCP client (up to 1 MiB/chunk).
+
+    Base64-encode the original bytes locally; omit file_ref and use offset=0
+    for the first chunk, then pass file_ref and next_offset from each response.
+    No OpenAI file metadata or external URL required. The reference is private
+    to the authenticated MCP service; staging is process-local, expires after
+    15 idle minutes, and is bounded by a shared 512 MB quota. Do not echo the
+    file reference publicly. Use upload_staged_file or discard_staged_file.
+    """
+    try:
+        result = STAGED_FILES.append(data_base64, file_ref, offset)
+    except StageError as exc:
+        result = exc.payload
+    return ToolResult(content=_format_result(result))
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True,
+                       "idempotentHint": False, "openWorldHint": True})
+async def upload_staged_file(
+    file_ref: str,
+    expected_size_bytes: int,
+    expected_sha256: str,
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    mode: str = "raw",
+    field_name: str = "file",
+    form_fields: dict[str, str] | None = None,
+    filename: str | None = None,
+    content_type: str | None = None,
+    basic_auth: dict[str, str] | None = None,
+    timeout: float = 600,
+    max_response_bytes: int = DEFAULT_LIMIT,
+    include_response_headers: bool = False,
+    max_total_response_bytes: int = MAX_STORED_BYTES,
+) -> ToolResult:
+    """Upload staged portable file bytes to an HTTP API (raw/multipart).
+
+    Supply the original file size and SHA-256 to verify completeness before
+    any upstream HTTP call. The reference is consumed once; this operation
+    executes directly in the same process as its stage. If that process is
+    replaced or routing changes, STAGED_FILE_NOT_FOUND means the staged
+    bytes are unavailable. A lost response during upload is an unknown
+    upstream outcome: never automatically replay a possibly successful write.
+    """
+    try:
+        if expected_size_bytes < 0 or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+            raise StageError("invalid_request", detail="expected size and SHA-256 are required")
+        with STAGED_FILES.consume(file_ref, expected_size_bytes, expected_sha256) as item:
+            result = await _execute_upload(
+                {}, method, url, headers, params, mode, field_name, form_fields,
+                filename, content_type, expected_sha256, basic_auth, timeout,
+                max_response_bytes, include_response_headers, max_total_response_bytes,
+                staged=item,
+            )
+    except StageError as exc:
+        result = exc.payload
+    return ToolResult(content=_format_result(result))
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True,
+                       "idempotentHint": True, "openWorldHint": False})
+def discard_staged_file(file_ref: str) -> ToolResult:
+    """Discard a portable staged file without sending any HTTP request."""
+    return ToolResult(content=_format_result({"discarded": STAGED_FILES.discard(file_ref)}))
 
 
 @mcp.tool()
