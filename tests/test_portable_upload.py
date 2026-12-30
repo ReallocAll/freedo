@@ -142,3 +142,55 @@ async def test_portable_mcp_roundtrip(monkeypatch, mode):
         })
         assert mismatch["error"] == "CONTENT_MISMATCH"
         assert seen == ["upload.test", "upload.test"]
+
+@pytest.mark.asyncio
+async def test_forced_base64_download_exact_bytes_inline_and_paged(monkeypatch):
+    original = b'{ "document" : "file data", "id": 42 }\r\n'
+    monkeypatch.setenv("APIKEY_SAMPLE", '{"key":"portable-secret"}')
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, content=original,
+                              headers={"Content-Type": "application/json"})
+    actual = server._execute_request
+    async def mock_execute(*args):
+        return await actual(*args, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(server, "_execute_request", mock_execute)
+    async with server.mcp._lifespan_manager(), Client(server.mcp) as client:
+        async def call(name, args):
+            result = await client.call_tool(name, args)
+            assert not result.is_error
+            return json.loads(result.content[0].text)
+        args = {
+            "method": "GET", "url": "https://download.test/file",
+            "execution": "direct", "response_format": "base64",
+        }
+        output = await call("http_request", {"base64": False, **args})
+        assert output["body_format"] == "base64"
+        assert base64.b64decode(output["body"]) == original
+        output = await call("http_request", {"payload": encoded(json.dumps({
+            **args, "max_response_bytes": 2,
+        }).encode("utf-8"))})
+        assert output["paged"]
+        assert output["body_format"] == "base64"
+        joined = bytearray()
+        offset = 0
+        while True:
+            page = await call("read_result", {
+                "result_ref": output["result_ref"], "offset": offset, "limit_bytes": 7,
+            })
+            assert page["data_encoding"] == "base64"
+            joined.extend(base64.b64decode(page["data"]))
+            if not page["has_more"]:
+                break
+            offset = page["next_offset"]
+        assert bytes(joined) == original
+        assert calls == ["/file", "/file"]
+
+def test_forced_base64_keeps_authenticated_json_redaction():
+    body = b'{"token":"\\u0073ecret"}'
+    fmt, sanitized, _ = server._safe_body(
+        body, "utf-8", "application/json", {"secret"}, True, force_base64=True,
+    )
+    assert fmt == "base64"
+    assert json.loads(sanitized) == {"token": "[REDACTED]"}

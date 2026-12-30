@@ -146,8 +146,10 @@ def _framed_size(payload: dict[str, Any]) -> int:
 
 
 def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
-               parse_json: bool) -> tuple[str, bytes, Any | None]:
+               parse_json: bool, force_base64: bool = False) -> tuple[str, bytes, Any | None]:
     """Redact before caching; small JSON may also be returned as a native value."""
+    if force_base64 and not used:
+        return "base64", body, None
     try:
         decoded = body.decode(encoding)
     except (UnicodeDecodeError, LookupError):
@@ -164,13 +166,18 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
             pass
         else:
             safe = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return "json", safe, value
+            return ("base64", safe, None) if force_base64 else ("json", safe, value)
 
+    original_decoded = decoded
     decoded = _redact(decoded, used)
     if json_type:
         # JSON string escaping may hide a secret from a literal replacement.
         for secret in sorted(used, key=len, reverse=True):
             decoded = decoded.replace(json.dumps(secret, ensure_ascii=True)[1:-1], "[REDACTED]")
+    if force_base64:
+        # Preserve the source byte representation when redaction was unnecessary.
+        # Authenticated JSON keeps normal parse/redaction semantics above.
+        return "base64", body if decoded == original_decoded else decoded.encode("utf-8"), None
     return ("json" if json_type and not parse_json else "text"), decoded.encode("utf-8"), None
 
 
@@ -289,7 +296,7 @@ def _redact_stream(source, dest, used: set[str]) -> None:
 
 
 def _materialize_paged(source, encoding: str, media_type: str,
-                       used: set[str]) -> tuple[str, bytes]:
+                       used: set[str], force_base64: bool = False) -> tuple[str, bytes]:
     """Redact and validate large responses without full-size intermediate copies."""
     # Avoid a second full-size disk copy when no credential needs redaction.
     with (tempfile.TemporaryFile() if used else nullcontext(source)) as clean:
@@ -302,7 +309,7 @@ def _materialize_paged(source, encoding: str, media_type: str,
             raise ResourceLimitError("redacted response exceeds maximum storage size")
         clean.seek(0)
         body_format = "base64"
-        if encoding.lower().replace("_", "-") in ("utf-8", "utf8", "utf-8-sig"):
+        if not force_base64 and encoding.lower().replace("_", "-") in ("utf-8", "utf8", "utf-8-sig"):
             try:
                 decoder = codecs.getincrementaldecoder(encoding)("strict")
                 while chunk := clean.read(1024 * 1024):
@@ -320,6 +327,7 @@ def _materialize_paged(source, encoding: str, media_type: str,
 async def _send_http_request(
     client: httpx.AsyncClient, request: httpx.Request, response_limit: int,
     total_limit: int, include_response_headers: bool, used: set[str],
+    response_format: str = "auto",
 ) -> dict[str, Any]:
     """Shared streaming response path for ordinary requests and file uploads."""
     response = await client.send(request, stream=True)
@@ -338,14 +346,15 @@ async def _send_http_request(
             media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if size > response_limit:
                 body_format, safe_bytes = _materialize_paged(
-                    output, response.encoding or "utf-8", media_type, used
+                    output, response.encoding or "utf-8", media_type, used,
+                    force_base64=response_format == "base64",
                 )
                 value = None
             else:
                 output.seek(0)
                 body_format, safe_bytes, value = _safe_body(
                     output.read(), response.encoding or "utf-8", media_type,
-                    used, parse_json=True
+                    used, parse_json=True, force_base64=response_format == "base64"
                 )
         safe_headers = (_redact(dict(response.headers), used)
                         if include_response_headers else None)
@@ -392,6 +401,7 @@ async def _execute_request(
     max_response_bytes: int = DEFAULT_LIMIT,
     include_response_headers: bool = False,
     max_total_response_bytes: int = MAX_STORED_BYTES,
+    response_format: str = "auto",
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -402,6 +412,8 @@ async def _execute_request(
         total_limit = _limit(max_total_response_bytes, "max_total_response_bytes", MAX_STORED_BYTES)
         if timeout <= 0:
             raise FreedoError("timeout must be positive")
+        if response_format not in ("auto", "base64"):
+            raise FreedoError("response_format must be auto or base64")
         if sum(value is not None for value in (json_body, text_body, form_body, body_base64)) > 1:
             raise FreedoError("Choose only one of json_body, text_body, form_body or body_base64")
 
@@ -442,7 +454,7 @@ async def _execute_request(
                 return {"error": "request_too_large", "limit_bytes": request_limit, "size_bytes": size}
 
             return await _send_http_request(
-                client, request, response_limit, total_limit, include_response_headers, used
+                client, request, response_limit, total_limit, include_response_headers, used, response_format
             )
     except FreedoError as exc:
         return {"error": "invalid_request", "detail": str(exc)}
@@ -607,6 +619,7 @@ class HttpRequestPayload(BaseModel):
     include_response_headers: bool = False
     max_total_response_bytes: int = MAX_STORED_BYTES
     execution: str = "auto"
+    response_format: str = "auto"
 
 
 def _decode_http_payload(payload: str) -> HttpRequestPayload:
@@ -643,6 +656,7 @@ async def http_request(
     execution: str = "auto",
     base64: bool = True,
     payload: str | None = None,
+    response_format: str = "auto",
 ) -> ToolResult:
     """Make any HTTP request. Use {{env:APIKEY_NAME}} in URL, headers, query or body.
 
@@ -655,6 +669,9 @@ async def http_request(
     (json/text/base64), and size_bytes. JSON media types return native JSON
     values; malformed JSON falls back to text. Use include_response_headers
     to return headers for pagination, redirects, caching, or diagnostics.
+    For file downloads set response_format="base64": preserve response bytes
+    without text transcoding when no redaction is required. Authenticated JSON
+    may be reserialized by normal credential redaction.
     HTTP 4xx/5xx are returned normally; redirects are never followed.
     Request bodies have a 2-4 MiB limit. The response inline limit is 2-4 MiB;
     larger bodies up to max_total_response_bytes (512 MiB default) are cached
@@ -681,7 +698,7 @@ async def http_request(
                 or max_response_bytes != DEFAULT_LIMIT
                 or include_response_headers
                 or max_total_response_bytes != MAX_STORED_BYTES
-                or execution != "auto"):
+                or execution != "auto" or response_format != "auto"):
             return ToolResult(content=_format_result({
                 "error": "invalid_request",
                 "detail": "base64=true requires payload only; omit plaintext HTTP arguments",
@@ -703,6 +720,7 @@ async def http_request(
         max_request_bytes, max_response_bytes = decoded.max_request_bytes, decoded.max_response_bytes
         include_response_headers = decoded.include_response_headers
         max_total_response_bytes, execution = decoded.max_total_response_bytes, decoded.execution
+        response_format = decoded.response_format
     elif payload is not None:
         return ToolResult(content=_format_result({
             "error": "invalid_request", "detail": "payload requires base64=true",
@@ -720,7 +738,7 @@ async def http_request(
     arguments = (
         method, url, headers, params, json_body, text_body, form_body,
         body_base64, basic_auth, effective_timeout, max_request_bytes,
-        max_response_bytes, include_response_headers, max_total_response_bytes,
+        max_response_bytes, include_response_headers, max_total_response_bytes, response_format,
     )
     if execution == "direct":
         return ToolResult(content=_format_result(await _execute_request(*arguments)))
