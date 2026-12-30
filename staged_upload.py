@@ -23,6 +23,19 @@ class StageError(ValueError):
         self.payload = {"error": code, **detail}
 
 
+def decode_chunk(data_base64: str) -> bytes:
+    """Bound allocation before decoding a portable MCP file chunk."""
+    if len(data_base64) > 4 * ((MAX_CHUNK_BYTES + 2) // 3):
+        raise StageError("chunk_too_large", max_chunk_bytes=MAX_CHUNK_BYTES)
+    try:
+        data = base64.b64decode(data_base64, validate=True)
+    except (ValueError, binascii.Error):
+        raise StageError("invalid_base64") from None
+    if len(data) > MAX_CHUNK_BYTES:
+        raise StageError("chunk_too_large", max_chunk_bytes=MAX_CHUNK_BYTES)
+    return data
+
+
 @dataclass
 class StagedFile:
     stream: BinaryIO
@@ -65,15 +78,7 @@ class StageStore:
     def append(self, data_base64: str, file_ref: str | None, offset: int) -> dict:
         if offset < 0:
             raise StageError("invalid_offset")
-        # Bound memory before decoding and reject noncanonical alphabet.
-        if len(data_base64) > 4 * ((MAX_CHUNK_BYTES + 2) // 3):
-            raise StageError("chunk_too_large", max_chunk_bytes=MAX_CHUNK_BYTES)
-        try:
-            data = base64.b64decode(data_base64, validate=True)
-        except (ValueError, binascii.Error):
-            raise StageError("invalid_base64") from None
-        if len(data) > MAX_CHUNK_BYTES:
-            raise StageError("chunk_too_large", max_chunk_bytes=MAX_CHUNK_BYTES)
+        data = decode_chunk(data_base64)
         with self._lock:
             self._expire()
             if file_ref is None:

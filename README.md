@@ -49,6 +49,7 @@ Plaintext calls are also supported: explicitly set `base64=false`, supply the HT
 | `list_env()` | List credential names and descriptions without returning secret values. |
 | `http_request(...)` | Send an HTTP request with optional credential substitution. |
 | `upload_file(file, method, url, ...)` | Stream a ChatGPT attachment to an HTTP API. |
+| `upload_file_base64(data_base64, method, url, ...)` | One-call portable raw/multipart upload (1 MiB). |
 | `stage_file_chunk(data_base64, offset=0, file_ref=None)` | Stage bytes from any MCP client, including Muse. |
 | `upload_staged_file(file_ref, expected_size_bytes, expected_sha256, method, url, ...)` | Upload verified staged bytes (raw or multipart). |
 | `discard_staged_file(file_ref)` | Remove an unused staged file. |
@@ -133,7 +134,7 @@ Each call downloads the attachment again and streams it through a temporary file
 ### Portable file uploads (Muse and other MCP clients)
 
 For a small raw HTTP body, use `http_request` with `body_base64` (2 MiB default, 4 MiB maximum).
-For multipart or larger files, use portable tools which do not require an OpenAI attachment or a public file URL.
+For multipart or larger files, use portable tools which do not require an OpenAI attachment or a public file URL. For files up to 1 MiB, prefer the one-call `upload_file_base64`: pass `data_base64` (original file bytes as Base64), `method`, `url` and the same optional upload parameters as `upload_file`. It runs directly, no staging affinity needed. For larger files, stage chunks as follows.
 
 1. Read the local file in original binary bytes. Call `stage_file_chunk` with the Base64-encoded first chunk (up to 1 MiB decoded), offset 0 and no file_ref.
 2. Pass the returned `file_ref` and `next_offset` with each subsequent Base64 chunk. If a call returns `offset_mismatch`, inspect `next_offset` rather than appending bytes twice. Each response reports the cumulative SHA-256.

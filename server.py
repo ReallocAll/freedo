@@ -7,6 +7,7 @@ import json
 import logging
 import tempfile
 from contextlib import nullcontext
+from io import BytesIO
 from datetime import timedelta
 from importlib.metadata import version
 import os
@@ -21,7 +22,7 @@ from fastmcp_tasks import TasksExtension
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from result_cache import MAX_STORED_BYTES, ResultCache, ResultNotFoundError, ResourceLimitError
-from staged_upload import MAX_UPLOAD_BYTES, StageError, StageStore, StagedFile
+from staged_upload import MAX_UPLOAD_BYTES, StageError, StageStore, StagedFile, decode_chunk
 
 mcp = FastMCP("Freedo", version=version("freedo"))
 mcp.add_extension(TasksExtension())
@@ -825,6 +826,50 @@ async def upload_file(
         return ToolResult(content=_format_result(await _execute_upload(*arguments)))
     return await _enqueue_task(_run_background_upload, arguments, execution)
 
+
+
+@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True,
+                       "idempotentHint": False, "openWorldHint": True})
+async def upload_file_base64(
+    data_base64: str,
+    method: str,
+    url: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    mode: str = "raw",
+    field_name: str = "file",
+    form_fields: dict[str, str] | None = None,
+    filename: str | None = None,
+    content_type: str | None = None,
+    expected_sha256: str | None = None,
+    basic_auth: dict[str, str] | None = None,
+    timeout: float = 600,
+    max_response_bytes: int = DEFAULT_LIMIT,
+    include_response_headers: bool = False,
+    max_total_response_bytes: int = MAX_STORED_BYTES,
+) -> ToolResult:
+    """Upload original Base64 file bytes from any MCP client (up to 1 MiB).
+
+    Direct one-shot raw or multipart upload: no stage, external URL, session
+    affinity, OpenAI attachment, or request envelope is needed. Supply the
+    filename, content_type and optional lowercase SHA-256 of the source file.
+    A lost response is an unknown upstream outcome; verify before resubmitting.
+    For larger uploads use stage_file_chunk and upload_staged_file.
+    """
+    try:
+        data = decode_chunk(data_base64)
+        with BytesIO(data) as stream:
+            item = StagedFile(stream, size=len(data))
+            item.digest.update(data)
+            result = await _execute_upload(
+                {}, method, url, headers, params, mode, field_name, form_fields,
+                filename, content_type, expected_sha256, basic_auth, timeout,
+                max_response_bytes, include_response_headers, max_total_response_bytes,
+                staged=item,
+            )
+    except StageError as exc:
+        result = exc.payload
+    return ToolResult(content=_format_result(result))
 
 
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False,

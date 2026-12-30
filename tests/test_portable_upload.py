@@ -94,7 +94,7 @@ async def test_portable_mcp_roundtrip(monkeypatch, mode):
     monkeypatch.setattr(server, "_execute_upload", mock_execute)
     async with server.mcp._lifespan_manager(), Client(server.mcp) as client:
         definitions = {t.name: t for t in await client.list_tools()}
-        for name in ("stage_file_chunk", "upload_staged_file", "discard_staged_file"):
+        for name in ("upload_file_base64", "stage_file_chunk", "upload_staged_file", "discard_staged_file"):
             definition = definitions[name].model_dump(by_alias=True)
             assert "openai/fileParams" not in (definition.get("_meta") or {})
         async def call(name, args):
@@ -129,3 +129,16 @@ async def test_portable_mcp_roundtrip(monkeypatch, mode):
         assert result["error"] == "STAGED_FILE_NOT_FOUND"
         assert seen == ["upload.test"]
         assert not (await call("discard_staged_file", {"file_ref": ref}))["discarded"]
+        direct_args = {k: v for k, v in args.items() if k not in ("file_ref", "expected_size_bytes")}
+        direct = await call("upload_file_base64", {
+            **direct_args, "data_base64": encoded(original),
+        })
+        assert direct["status_code"] == 201
+        assert direct["upload"]["sha256"] == args["expected_sha256"]
+        assert seen == ["upload.test", "upload.test"]
+        mismatch = await call("upload_file_base64", {
+            **direct_args, "data_base64": encoded(original),
+            "expected_sha256": "0" * 64,
+        })
+        assert mismatch["error"] == "CONTENT_MISMATCH"
+        assert seen == ["upload.test", "upload.test"]
