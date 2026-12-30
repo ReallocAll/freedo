@@ -145,18 +145,48 @@ def _framed_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _redact_file_bytes(data: bytes, used: set[str]) -> bytes:
-    """Never let Base64 formatting hide literal or JSON-escaped credentials."""
-    patterns = {
-        value
-        for secret in used
-        for value in (secret.encode("utf-8"),
-                      json.dumps(secret, ensure_ascii=True)[1:-1].encode("ascii"))
-        if value
+def _file_redaction_patterns(used: set[str], encoding: str) -> set[bytes]:
+    """Literal/escaped bytes for supported charsets; fail closed otherwise."""
+    if not used:
+        return set()
+    try:
+        canonical = codecs.lookup(encoding).name
+    except LookupError:
+        raise FreedoError("Unsupported authenticated file response charset") from None
+    unicode_variants = {"utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
+    supported = unicode_variants | {
+        "utf-8-sig", "utf-16", "utf-32", "ascii", "iso8859-1", "cp1252",
+        "gbk", "gb18030", "big5", "shift_jis", "euc_jp", "euc_kr",
     }
-    for pattern in sorted(patterns, key=len, reverse=True):
-        data = data.replace(pattern, b"[REDACTED]")
-    return data
+    if canonical not in supported:
+        raise FreedoError("Unsupported authenticated file response charset")
+    # Include BOM-free UTF variants even if the source declares UTF-8. A
+    # binary response can contain embedded text in a different Unicode format.
+    encodings = unicode_variants | {
+        "utf-8" if canonical == "utf-8-sig" else canonical
+    }
+    encodings -= {"utf-16", "utf-32"}  # explicit variants omit a leading BOM
+    patterns: set[bytes] = set()
+    for secret in used:
+        for value in (secret, json.dumps(secret, ensure_ascii=True)[1:-1]):
+            for charset in encodings:
+                try:
+                    patterns.add(value.encode(charset))
+                except UnicodeEncodeError:
+                    # The literal cannot appear in this encoding; other byte
+                    # variants and JSON escaping are still checked.
+                    pass
+    patterns.discard(b"")
+    return patterns
+
+
+def _redact_file_bytes(data: bytes, used: set[str], encoding: str) -> bytes:
+    """Never let Base64 formatting hide literal or JSON-escaped credentials."""
+    patterns = _file_redaction_patterns(used, encoding)
+    if not patterns:
+        return data
+    matcher = re.compile(b"|".join(re.escape(pattern) for pattern in sorted(patterns, key=len, reverse=True)))
+    return matcher.sub(b"[REDACTED]", data)
 
 
 def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
@@ -168,7 +198,7 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
         decoded = body.decode(encoding)
     except (UnicodeDecodeError, LookupError):
         if force_base64:
-            return "base64", _redact_file_bytes(body, used), None
+            return "base64", _redact_file_bytes(body, used, encoding), None
         result = body
         for secret in sorted(used, key=len, reverse=True):
             result = result.replace(secret.encode("utf-8"), b"[REDACTED]")
@@ -182,7 +212,7 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
             pass
         else:
             safe = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return ("base64", _redact_file_bytes(safe, used), None) if force_base64 else ("json", safe, value)
+            return ("base64", _redact_file_bytes(safe, used, encoding), None) if force_base64 else ("json", safe, value)
 
     original_decoded = decoded
     decoded = _redact(decoded, used)
@@ -194,7 +224,7 @@ def _safe_body(body: bytes, encoding: str, media_type: str, used: set[str],
         # Preserve the source byte representation when redaction was unnecessary.
         # Authenticated JSON keeps normal parse/redaction semantics above.
         safe = body if decoded == original_decoded else decoded.encode("utf-8")
-        return "base64", _redact_file_bytes(safe, used), None
+        return "base64", _redact_file_bytes(safe, used, encoding), None
     return ("json" if json_type and not parse_json else "text"), decoded.encode("utf-8"), None
 
 
@@ -279,13 +309,14 @@ def _page_payload(reference: str, data: bytes, body_format: str, offset: int,
     return best
 
 
-def _redact_stream(source, dest, used: set[str]) -> None:
+def _redact_stream(source, dest, used: set[str], file_encoding: str | None = None) -> None:
     """Bounded-memory credential replacement across read boundaries."""
-    values = set()
-    for secret in used:
-        values.add(secret.encode("utf-8"))
-        values.add(json.dumps(secret, ensure_ascii=True)[1:-1].encode("ascii"))
-    values.discard(b"")
+    values = _file_redaction_patterns(used, file_encoding) if file_encoding is not None else set()
+    if file_encoding is None:
+        for secret in used:
+            values.add(secret.encode("utf-8"))
+            values.add(json.dumps(secret, ensure_ascii=True)[1:-1].encode("ascii"))
+        values.discard(b"")
     if not values:
         while chunk := source.read(1024 * 1024):
             dest.write(chunk)
@@ -319,7 +350,7 @@ def _materialize_paged(source, encoding: str, media_type: str,
     with (tempfile.TemporaryFile() if used else nullcontext(source)) as clean:
         source.seek(0)
         if used:
-            _redact_stream(source, clean, used)
+            _redact_stream(source, clean, used, encoding if force_base64 else None)
         clean.seek(0, 2)
         size = clean.tell()
         if size > MAX_STORED_BYTES:

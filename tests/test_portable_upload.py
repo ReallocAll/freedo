@@ -202,3 +202,20 @@ def test_forced_base64_redacts_literal_bytes_even_with_wrong_charset():
     )
     assert fmt == "base64"
     assert sanitized == b"[REDACTED]!"
+
+def test_portable_charset_credential_redaction_inline_and_paged():
+    from io import BytesIO
+    original = "secret".encode("utf-16-le") + b"\xff"
+    assert server._safe_body(original, "utf-16-le", "application/octet-stream",
+                             {"secret"}, True, force_base64=True) == (
+        "base64", b"[REDACTED]\xff", None,
+    )
+    source = BytesIO(b"x" * (1024 * 1024 - 1) + original)
+    dest = BytesIO()
+    server._redact_stream(source, dest, {"secret"}, "utf-16-le")
+    assert dest.getvalue() == b"x" * (1024 * 1024 - 1) + b"[REDACTED]\xff"
+    with pytest.raises(server.FreedoError, match="Unsupported"):
+        server._safe_body(original, "iso2022_jp", "application/octet-stream",
+                          {"secret"}, True, force_base64=True)
+    with pytest.raises(server.FreedoError, match="Unsupported"):
+        server._redact_stream(BytesIO(original), BytesIO(), {"secret"}, "iso2022_jp")
